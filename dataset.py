@@ -1,74 +1,297 @@
-import os
-import torch
+
+"""
+Audio Dataset for 1D U-Net Noise Cancellation.
+
+Loads paired noisy and clean WAV files, applies consistent
+preprocessing, and returns PyTorch tensors.
+
+Input:
+    Noisy audio: (1, target_length)
+
+Target:
+    Clean audio: (1, target_length)
+"""
+
+from pathlib import Path
+from typing import List, Tuple, Dict, Union
+
 import librosa
 import numpy as np
+import torch
 from torch.utils.data import Dataset
-from pathlib import Path
-from typing import Tuple
-import seaborn
-from datetime import time
+
 
 class AudioDataset(Dataset):
-    def __init__(self, clean_folder: str, noisy_folder: str, sr: int = 16000, target_length: int = 32000):
+    """
+    PyTorch Dataset for paired audio denoising.
+
+    Expected directory structure:
+
+        dataset/
+        ├── clean/
+        │   ├── audio_001.wav
+        │   └── audio_002.wav
+        │
+        └── noisy/
+            ├── audio_001.wav
+            └── audio_002.wav
+    """
+
+    def __init__(
+        self,
+        clean_folder: Union[str, Path],
+        noisy_folder: Union[str, Path],
+        sample_rate: int = 16_000,
+        target_length: int = 32_000,
+        random_crop: bool = True,
+    ) -> None:
+        super().__init__()
+
+        self.clean_folder = Path(clean_folder)
+        self.noisy_folder = Path(noisy_folder)
+
+        self.sample_rate = sample_rate
+        self.target_length = target_length
+        self.random_crop = random_crop
+
+        self._validate_config()
+        self.file_pairs = self._build_file_pairs()
+
+    # =====================================================
+    # VALIDATION
+    # =====================================================
+
+    def _validate_config(self) -> None:
+        """Validate dataset configuration and directories."""
+
+        if not self.clean_folder.is_dir():
+            raise FileNotFoundError(
+                f"Clean audio directory not found: {self.clean_folder}"
+            )
+
+        if not self.noisy_folder.is_dir():
+            raise FileNotFoundError(
+                f"Noisy audio directory not found: {self.noisy_folder}"
+            )
+
+        if self.sample_rate <= 0:
+            raise ValueError("Sample rate must be positive.")
+
+        if self.target_length <= 0:
+            raise ValueError("Target length must be positive.")
+
+    # =====================================================
+    # FILE DISCOVERY
+    # =====================================================
+
+    def _build_file_pairs(self) -> List[Dict[str, Path]]:
         """
+        Discover matching clean and noisy audio files.
+
+        Matching is performed using filenames.
+        """
+
+        noisy_files = sorted(
+            self.noisy_folder.glob("*.wav")
+        )
+
+        file_pairs = []
+
+        for noisy_file in noisy_files:
+
+            clean_file = self.clean_folder / noisy_file.name
+
+            if clean_file.is_file():
+
+                file_pairs.append({
+                    "noisy": noisy_file,
+                    "clean": clean_file,
+                })
+
+        if not file_pairs:
+            raise ValueError(
+                "No matching clean/noisy WAV file pairs found."
+            )
+
+        print(f"Dataset initialized: {len(file_pairs)} audio pairs")
+
+        return file_pairs
+
+    # =====================================================
+    # AUDIO LOADING
+    # =====================================================
+
+    def _load_audio(self, filepath: Path) -> np.ndarray:
+        """
+        Load audio as mono float32 at the configured sample rate.
+        """
+
+        try:
+            audio, _ = librosa.load(
+                str(filepath),
+                sr=self.sample_rate,
+                mono=True,
+                dtype=np.float32,
+            )
+
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load audio: {filepath}"
+            ) from exc
+
+        if audio.size == 0:
+            raise ValueError(
+                f"Audio file is empty: {filepath}"
+            )
+
+        if not np.isfinite(audio).all():
+            raise ValueError(
+                f"Audio contains invalid values: {filepath}"
+            )
+
+        return audio
+
+    # =====================================================
+    # AUDIO PREPROCESSING
+    # =====================================================
+
+    def _process_audio(
+        self,
+        audio: np.ndarray,
+        start: int = 0,
+    ) -> np.ndarray:
+        """
+        Pad or crop audio to the configured target length.
+
         Args:
-            clean_folder: Path to clean audio files
-            noisy_folder: Path to noisy audio files
-            sr: Sample rate for audio loading
-            target_length: Target length in samples (must be positive)
+            audio: Input audio waveform.
+            start: Starting sample for cropping.
+
+        Returns:
+            Processed audio with fixed length.
         """
-        self.sr = sr
-        self.target_length = max(1, target_length)  # Ensure positive length
-        
-        # Validate folders exist
-        clean_path = Path(clean_folder)
-        noisy_path = Path(noisy_folder)
-        if not clean_path.exists():
-            raise ValueError(f"Clean folder does not exist: {clean_folder}")
-        if not noisy_path.exists():
-            raise ValueError(f"Noisy folder does not exist: {noisy_folder}")
-        
-        # Build file pairs with validation
-        self.file_pairs = []
-        for noisy_file in noisy_path.glob("*.wav"):
-            clean_file = clean_path / noisy_file.name
-            if clean_file.exists():
-                self.file_pairs.append({'noisy': str(noisy_file), 'clean': str(clean_file)})
-        
-        if not self.file_pairs:
-            raise ValueError("No matching audio pairs found")
-    
+
+        audio_length = len(audio)
+
+        if audio_length < self.target_length:
+
+            padding = self.target_length - audio_length
+
+            return np.pad(
+                audio,
+                (0, padding),
+                mode="constant",
+            )
+
+        if audio_length > self.target_length:
+
+            max_start = audio_length - self.target_length
+
+            if self.random_crop:
+                start = np.random.randint(
+                    0,
+                    max_start + 1,
+                )
+            else:
+                start = min(max(start, 0), max_start)
+
+            return audio[
+                start:start + self.target_length
+            ]
+
+        return audio
+
+    # =====================================================
+    # TENSOR CONVERSION
+    # =====================================================
+
+    @staticmethod
+    def _to_tensor(audio: np.ndarray) -> torch.Tensor:
+        """
+        Convert waveform to PyTorch tensor.
+
+        Output shape: (1, samples)
+        """
+
+        return torch.from_numpy(
+            np.ascontiguousarray(audio, dtype=np.float32)
+        ).unsqueeze(0)
+
+    # =====================================================
+    # DATASET INTERFACE
+    # =====================================================
+
     def __len__(self) -> int:
         return len(self.file_pairs)
-    
-    def _process_audio(self, audio: np.ndarray) -> np.ndarray:
-        """Pad or crop audio to target length"""
-        audio_len = len(audio)
-        if audio_len < self.target_length:
-            return np.pad(audio, (0, self.target_length - audio_len), mode='constant')
-        elif audio_len > self.target_length:
-            start = np.random.randint(0, audio_len - self.target_length + 1)
-            return audio[start:start + self.target_length]
-        return audio
-    
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        if idx < 0 or idx >= len(self.file_pairs):
-            raise IndexError(f"Index {idx} out of range [0, {len(self.file_pairs)})")
-        
-        pair = self.file_pairs[idx]
-        
+
+    def __getitem__(
+        self,
+        index: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Retrieve a paired noisy and clean audio sample.
+
+        Returns:
+            noisy_tensor: (1, target_length)
+            clean_tensor: (1, target_length)
+        """
+
+        if index < 0 or index >= len(self):
+            raise IndexError(
+                f"Index {index} out of range. "
+                f"Dataset size: {len(self)}"
+            )
+
+        pair = self.file_pairs[index]
+
         try:
-            # Load audio with error handling
-            noisy, _ = librosa.load(pair['noisy'], sr=self.sr, mono=True)
-            clean, _ = librosa.load(pair['clean'], sr=self.sr, mono=True)
-            
-            # Process to target length
-            noisy = self._process_audio(noisy)
-            clean = self._process_audio(clean)
-            
-            # Convert to tensors
-            return (torch.from_numpy(noisy).float().unsqueeze(0),
-                    torch.from_numpy(clean).float().unsqueeze(0))
-        
-        except Exception as e:
-            raise RuntimeError(f"Failed to load audio pair at index {idx}: {pair['noisy']}") from e
+            # Load paired audio.
+            noisy_audio = self._load_audio(
+                pair["noisy"]
+            )
+
+            clean_audio = self._load_audio(
+                pair["clean"]
+            )
+
+            # Apply the same crop offset to both signals.
+            # This preserves temporal alignment.
+            if self.random_crop:
+
+                max_start = max(
+                    0,
+                    min(
+                        len(noisy_audio),
+                        len(clean_audio),
+                    ) - self.target_length,
+                )
+
+                crop_start = np.random.randint(
+                    0,
+                    max_start + 1,
+                ) if max_start > 0 else 0
+
+            else:
+                crop_start = 0
+
+            noisy_audio = self._process_audio(
+                noisy_audio,
+                start=crop_start,
+            )
+
+            clean_audio = self._process_audio(
+                clean_audio,
+                start=crop_start,
+            )
+
+            # Convert to tensors.
+            noisy_tensor = self._to_tensor(noisy_audio)
+            clean_tensor = self._to_tensor(clean_audio)
+
+            return noisy_tensor, clean_tensor
+
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to process audio pair at index {index}: "
+                f"{pair['noisy'].name}"
+            ) from exc
